@@ -13,10 +13,10 @@ const BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 // models, so they aren't retired out from under the app the way pinned names are.
 // Flash-Lite goes first: on the free tier it answers a report-sized request in about two
 // seconds, where Flash took from 15 seconds to well over a minute and has a smaller daily
-// quota. GEMINI_MODEL, if set, is tried before both.
-const MODEL_CANDIDATES = [process.env.GEMINI_MODEL, "gemini-flash-lite-latest", "gemini-flash-latest"].filter(
-  (m): m is string => Boolean(m),
-);
+// quota. Flash-Lite also gets a second try before Flash: when it's slow it is usually one
+// stuck request, and Flash's quota is often used up already. GEMINI_MODEL, if set, goes first.
+const LITE = "gemini-flash-lite-latest";
+const ATTEMPTS = [process.env.GEMINI_MODEL, LITE, LITE, "gemini-flash-latest"].filter((m): m is string => Boolean(m));
 
 // The AI routes may run for 60 seconds on Vercel. Each attempt gets its own deadline and
 // all attempts share one budget, so a slow model can't run the request past that limit.
@@ -52,8 +52,11 @@ export async function generateJson<T>(opts: {
 
   const deadline = Date.now() + TOTAL_BUDGET_MS;
   let lastError: GeminiError = new GeminiError("No Gemini model candidates", "api");
+  // models that answered with an error a second try won't fix (quota, unknown model, bad request)
+  const skip = new Set<string>();
 
-  for (const model of MODEL_CANDIDATES) {
+  for (const model of ATTEMPTS) {
+    if (skip.has(model)) continue;
     const remaining = deadline - Date.now();
     if (remaining < 3_000) break;
     const timeout = Math.min(ATTEMPT_TIMEOUT_MS, remaining);
@@ -82,6 +85,7 @@ export async function generateJson<T>(opts: {
       if (!res.ok) {
         // 404: model not available on this key. 429: that model's quota is used up, but the
         // next one has its own. 400 and 5xx: try the next model too.
+        if (res.status < 500) skip.add(model);
         lastError =
           res.status === 429
             ? new GeminiError("Gemini free-tier quota reached", "quota")

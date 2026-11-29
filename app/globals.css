@@ -244,6 +244,19 @@ select.input-dark option {
     animation-duration: 2.4s;
   }
 }
+/* sits inside a line of small text */
+.spinner-sm {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+  vertical-align: -1px;
+}
+
+/* during a re-analysis the report's header, which shows the progress, stays bright */
+.report-refreshing > :not(.report-head) {
+  opacity: 0.5;
+  transition: opacity 300ms;
+}
 
 /* divide-y separators use the hairline token. Tailwind v4 draws them as bottom
    borders on every child but the last, so color all children, not just siblings. */

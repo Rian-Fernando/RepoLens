@@ -20,16 +20,11 @@ import ScoreHistory from "@/components/ScoreHistory";
 import WatchButton from "@/components/WatchButton";
 import GoalChip from "@/components/GoalChip";
 import SignInPrompt from "@/components/SignInPrompt";
+import { recheckAuth, useAuth } from "@/components/useAuth";
 import { buildMarkdownReport } from "@/lib/markdown";
 import Link from "next/link";
 
 type Phase = "idle" | "analyzing" | "done";
-
-interface AuthState {
-  live: boolean;
-  configured: boolean;
-  login: string | null;
-}
 
 class AnalyzeError extends Error {
   constructor(
@@ -49,9 +44,18 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const d = data as { error?: string; needsSignIn?: boolean };
-    throw new AnalyzeError(d.error ?? `Request failed (${res.status})`, Boolean(d.needsSignIn));
+    const fallback =
+      res.status === 504 ? "That took too long and was stopped. Try again in a minute." : `Request failed (${res.status})`;
+    throw new AnalyzeError(d.error ?? fallback, Boolean(d.needsSignIn));
   }
   return data as T;
+}
+
+/** "score unchanged", "up 3 points", "down 1 point" */
+function scoreChange(before: number, after: number): string {
+  const d = after - before;
+  if (d === 0) return "score unchanged";
+  return `${d > 0 ? "up" : "down"} ${Math.abs(d)} point${Math.abs(d) === 1 ? "" : "s"}`;
 }
 
 /** "3 hours ago", "4 months ago" */
@@ -86,22 +90,23 @@ export default function Analyzer({
   const [role, setRole] = useState<RoleId>("fullstack");
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
-  const [needsSignIn, setNeedsSignIn] = useState<string | null>(null);
+  // the profile that needs a sign-in, and a message when it's because a sign-in expired
+  const [needsSignIn, setNeedsSignIn] = useState<{ login: string; message?: string } | null>(null);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [suggestions, setSuggestions] = useState<Suggestions | null>(null);
   const [suggestError, setSuggestError] = useState<string | null>(null);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [origin, setOrigin] = useState("");
   const [style, setStyle] = useState<"coach" | "roast">("coach");
-  const [auth, setAuth] = useState<AuthState | null>(null);
+  const auth = useAuth();
   const autoranRef = useRef(false);
+  const busyRef = useRef(false);
+  const [refreshing, setRefreshing] = useState(false);
+  // the score before a re-analysis, to say what changed
+  const [scoreBefore, setScoreBefore] = useState<number | null>(null);
 
   useEffect(() => {
     setOrigin(window.location.origin);
-    fetch("/api/auth/me")
-      .then((r) => r.json())
-      .then(setAuth)
-      .catch(() => setAuth(null));
   }, []);
 
   const fetchSuggestions = useCallback(async (a: Analysis, r: RoleId, mode: "coach" | "roast" = "coach") => {
@@ -120,21 +125,30 @@ export default function Analyzer({
   const run = useCallback(
     async (name: string, r: RoleId, refresh = false) => {
       const login = name.trim().replace(/^@/, "");
-      if (!login) return;
+      // one analysis at a time: another click while one is running does nothing
+      if (!login || busyRef.current) return;
+      busyRef.current = true;
       setPhase("analyzing");
+      setRefreshing(refresh);
+      setScoreBefore(null);
       setError(null);
       setNeedsSignIn(null);
-      setSuggestions(null);
-      setSuggestError(null);
       try {
         const a = await postJson<Analysis>("/api/analyze", { username: login, refresh });
+        if (refresh && analysis) setScoreBefore(analysis.overallScore);
         setAnalysis(a);
         setPhase("done");
         void fetchSuggestions(a, r);
       } catch (err) {
-        if (err instanceof AnalyzeError && err.needsSignIn) setNeedsSignIn(login);
-        else setError(err instanceof Error ? err.message : "Analysis failed.");
+        if (err instanceof AnalyzeError && err.needsSignIn) {
+          // During a re-analysis this means the sign-in expired: say so, and update the header too.
+          setNeedsSignIn({ login, message: refresh ? err.message : undefined });
+          if (refresh) recheckAuth();
+        } else setError(err instanceof Error ? err.message : "Analysis failed.");
         setPhase(analysis ? "done" : "idle");
+      } finally {
+        busyRef.current = false;
+        setRefreshing(false);
       }
     },
     [analysis, fetchSuggestions],
@@ -244,7 +258,7 @@ export default function Analyzer({
 
         {needsSignIn ? (
           <div className={`mt-6 max-w-3xl text-left ${hero && !analysis ? "mx-auto" : ""}`}>
-            <SignInPrompt returnTo={`/u/${needsSignIn}`} />
+            <SignInPrompt returnTo={`/u/${needsSignIn.login}`} message={needsSignIn.message} />
           </div>
         ) : null}
 
@@ -258,7 +272,10 @@ export default function Analyzer({
       </section>
 
       {analysis && (
-        <div className="space-y-5" style={{ opacity: phase === "analyzing" ? 0.5 : 1, transition: "opacity 300ms" }}>
+        <div
+          className={`space-y-5 ${refreshing ? "report-refreshing" : ""}`}
+          style={{ opacity: phase === "analyzing" && !refreshing ? 0.5 : 1, transition: "opacity 300ms" }}
+        >
           {/* print-only report header */}
           <div className="print-only">
             <p className="text-sm">
@@ -267,7 +284,7 @@ export default function Analyzer({
           </div>
 
           {/* profile + score */}
-          <section className="card p-6 flex flex-col sm:flex-row sm:items-center gap-6">
+          <section className="report-head card p-6 flex flex-col sm:flex-row sm:items-center gap-6">
             <div className="flex items-start gap-5 flex-1 min-w-0">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
@@ -298,8 +315,18 @@ export default function Analyzer({
                 <p className="text-xs mt-2" style={{ color: "var(--text-muted)" }}>
                   On GitHub since {analysis.profile.createdAt.slice(0, 4)} · {formatCompact(analysis.profile.followers)}{" "}
                   followers · top {analysis.totals.analyzed} repos analyzed
-                  {analysis.fromCache && analysis.cacheAgeMinutes != null ? ` · analyzed ${ago(analysis.cacheAgeMinutes)}` : ""}
-                  {analysis.fromCache && signedIn ? (
+                  {analysis.fromCache
+                    ? analysis.cacheAgeMinutes != null
+                      ? ` · analyzed ${ago(analysis.cacheAgeMinutes)}`
+                      : ""
+                    : " · analyzed just now"}
+                  {scoreBefore !== null && !analysis.fromCache ? ` · ${scoreChange(scoreBefore, analysis.overallScore)}` : ""}
+                  {refreshing ? (
+                    <span className="print-hide" role="status" style={{ color: "var(--text-secondary)" }}>
+                      {" · "}
+                      <span className="spinner spinner-sm" aria-hidden /> re-analyzing, about 20 seconds
+                    </span>
+                  ) : analysis.fromCache && signedIn ? (
                     <>
                       {" · "}
                       <button

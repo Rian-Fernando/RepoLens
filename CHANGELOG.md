@@ -3,6 +3,28 @@
 All notable changes to RepoLens. Dates are release dates; the live app updates on every
 push to `main`.
 
+## 2026-11-28: Re-analyze you can see
+
+- Re-analyze shows that it's working. The link turns into "re-analyzing, about 20 seconds" with
+  a spinner, the rest of the report dims, and a second click can't start a second run. When it's
+  done, the report says "analyzed just now" and whether the score moved
+- Re-analyze always reads GitHub as it is now. Before, GitHub's answers were reused for 5
+  minutes, and an older copy could be served after that, so a re-analysis could come back
+  with the same data
+- A sign-in lasts 8 hours. If it ran out while the page was open, re-analyze quietly showed the
+  old report again. Now it asks you to sign in again, and the header catches up when you come
+  back to the tab
+- When re-analyze hits the hourly limit (10 fresh analyses per person), it says so instead of
+  quietly showing the old report
+- A slow GitHub can't push an analysis past Vercel's 60-second limit. Each request gets 8
+  seconds, and after 30 seconds the analysis finishes with the repos it has read (the report
+  says how many)
+- Gemini Flash-Lite gets a second try before Flash. A slow answer is usually one stuck request,
+  and Flash's free quota is small, so before this one stuck request meant the rules engine
+  answered
+- The weekly check also confirms that re-analyze without a sign-in asks for one. It no longer
+  fails when Gemini is briefly busy and the rules engine answers its first try
+
 ## 2026-11-19: Smoother navigation, faster AI
 
 - Moving between pages no longer reloads the whole site. Links use client-side navigation, so

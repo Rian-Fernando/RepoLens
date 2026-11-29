@@ -20,6 +20,15 @@ import { getGuardUntil, setGuardUntil } from "./db";
 const API = "https://api.github.com";
 export const DEEP_DIVE_LIMIT = 12;
 
+/** Longest a single GitHub request may take. */
+const REQUEST_TIMEOUT_MS = 8_000;
+/**
+ * Vercel stops /api/analyze at 60 seconds. After 30, no new repository or search is
+ * started, so even a slow crawl finishes in time, with the repos read so far (the
+ * report says how many). A normal crawl takes about 15 seconds.
+ */
+const CRAWL_BUDGET_MS = 30_000;
+
 /**
  * GLOBAL KILL SWITCH — GitHub API access is OFF unless explicitly enabled.
  *
@@ -138,8 +147,11 @@ async function request(path: string, ctx: CallContext, raw = false): Promise<Res
   if (!GITHUB_API_ENABLED) throw new GitHubError(GITHUB_PAUSED_MESSAGE, 503);
   const res = await fetch(`${API}${path}`, {
     headers: headers(ctx.token, raw),
-    // GitHub data for a profile changes slowly; identical requests within 5 minutes reuse the response
-    next: { revalidate: 300 },
+    // Always GitHub as it is now: a re-analysis has to see today's repositories. (A reused
+    // response could be minutes or days old.) Repeat visits read the saved report instead.
+    cache: "no-store",
+    // one stuck request shouldn't sink the whole analysis
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const isSearch = res.headers.get("x-ratelimit-resource") === "search";
 
@@ -202,6 +214,9 @@ export async function collect(username: string, visitorToken?: string): Promise<
   // outbound addresses with other sites. No token means no crawl.
   if (!ctx.token) throw new GitHubError(SIGN_IN_MESSAGE, 401);
 
+  const stopAt = Date.now() + CRAWL_BUDGET_MS;
+  const outOfTime = () => Date.now() > stopAt;
+
   if (ctx.shared && (await githubBreakerOpenUntil())) {
     throw new GitHubError("RepoLens has paused GitHub requests to stay inside GitHub's rate limits. Please try again later.", 429);
   }
@@ -227,8 +242,22 @@ export async function collect(username: string, visitorToken?: string): Promise<
   const rethrowLimits = (e: unknown) => {
     if (e instanceof GitHubError && (e.status === 429 || e.status === 503)) throw e;
   };
+  // profile README (username/username) — the most-viewed file on any profile. Read before
+  // the repos, so a crawl that runs out of time never reports it as missing.
+  const hasProfileReadme = await gh<string>(
+    `/repos/${encodeURIComponent(username)}/${encodeURIComponent(username)}/readme`,
+    ctx,
+    true,
+  )
+    .then((text) => text.trim().length > 100)
+    .catch((e) => {
+      rethrowLimits(e);
+      return false;
+    });
+
   const deepDive: CollectedRepo[] = [];
   for (const repo of targets) {
+    if (outOfTime()) break;
     const base = `/repos/${repo.owner.login}/${encodeURIComponent(repo.name)}`;
     const languages = await gh<Record<string, number>>(`${base}/languages`, ctx).catch((e) => {
       rethrowLimits(e);
@@ -255,21 +284,10 @@ export async function collect(username: string, visitorToken?: string): Promise<
     });
   }
 
-  // profile README (username/username) — the most-viewed file on any profile
-  const hasProfileReadme = await gh<string>(
-    `/repos/${encodeURIComponent(username)}/${encodeURIComponent(username)}/readme`,
-    ctx,
-    true,
-  )
-    .then((text) => text.trim().length > 100)
-    .catch((e) => {
-      rethrowLimits(e);
-      return false;
-    });
-
   // Collaboration beyond own repos, via Search (its own, lower limit). Totals only;
   // null means "couldn't measure" and never blocks the report.
   const searchCount = async (q: string): Promise<number | null> => {
+    if (outOfTime()) return null;
     try {
       const res = await request(`/search/issues?q=${encodeURIComponent(q)}&per_page=1`, ctx);
       if (!res.ok) return null;

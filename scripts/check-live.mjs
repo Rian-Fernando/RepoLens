@@ -162,6 +162,13 @@ await check("a new profile asks for a sign-in instead of crawling", async () => 
   ensure(res.status === 401 && body.needsSignIn === true, `HTTP ${res.status}: ${body.error ?? ""}`);
 });
 
+await check("re-analyze without a sign-in asks for one", async () => {
+  // what a page left open past its 8-hour sign-in sends; it must never re-send the old report
+  const res = await request("/api/analyze", { method: "POST", body: { username: SAVED, refresh: true } });
+  const body = await readJson(res);
+  ensure(res.status === 401 && body.needsSignIn === true, `HTTP ${res.status}${body.overallScore != null ? ", the old report came back" : ""}`);
+});
+
 await check("score API", async () => {
   const res = await request(`/api/score/${SAVED}`);
   const body = await readJson(res);
@@ -176,8 +183,10 @@ async function answeredByGemini(path, body, looksRight) {
     const res = await request(path, { method: "POST", body, timeout: 70_000 });
     const answer = await readJson(res);
     ensure(res.ok, `HTTP ${res.status}: ${answer.error ?? ""}`);
-    ensure(looksRight(answer), "the answer is missing parts");
-    if (answer.engine === "gemini") return attempt === 1 ? "gemini" : "gemini, on the second try";
+    if (answer.engine === "gemini") {
+      ensure(looksRight(answer), "Gemini's answer is missing parts");
+      return attempt === 1 ? "gemini" : "gemini, on the second try";
+    }
     if (attempt === 1) await pause(60_000); // a busy minute on the free tier; try once more
   }
   throw new Error("the rules engine answered twice, so Gemini is unavailable (key, quota or model)");

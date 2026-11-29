@@ -1,27 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { GitHubMark } from "./icons";
+import { useAuth } from "./useAuth";
 import Link from "next/link";
-
-interface AuthState {
-  live: boolean;
-  configured: boolean;
-  login: string | null;
-}
 
 /** Header sign-in control. Renders nothing until "Sign in with GitHub" is configured. */
 export default function AuthButton() {
   const pathname = usePathname();
-  const [auth, setAuth] = useState<AuthState | null>(null);
-
-  useEffect(() => {
-    fetch("/api/auth/me")
-      .then((r) => r.json())
-      .then(setAuth)
-      .catch(() => setAuth(null));
-  }, []);
+  const auth = useAuth();
 
   if (!auth?.configured) return null;
 

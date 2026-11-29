@@ -10,7 +10,7 @@ import {
 import { analyze } from "@/lib/analyze";
 import { countFreshAnalyses, getBench, getCachedAnalysis, recordScore, setCachedAnalysis } from "@/lib/db";
 import { overLimit, overLimitFor } from "@/lib/guard";
-import { LOGIN_COOKIE, sessionLogin, sessionToken, TOKEN_COOKIE } from "@/lib/oauth";
+import { LOGIN_COOKIE, sessionLogin, sessionToken, signInConfigured, TOKEN_COOKIE } from "@/lib/oauth";
 import type { Analysis } from "@/lib/types";
 
 export const maxDuration = 60;
@@ -33,6 +33,8 @@ const SHARED_CRAWLS_PER_HOUR = Math.max(1, Number(process.env.GITHUB_HOURLY_ANAL
 const BUSY_MESSAGE =
   "RepoLens is holding back on GitHub requests right now to stay inside GitHub's rate limits. Try again a little later.";
 
+const EXPIRED_MESSAGE = "Your GitHub sign-in has expired (sign-ins last 8 hours). Sign in again to keep analyzing.";
+
 async function cachedReport(username: string, maxAgeMinutes: number) {
   const cached = await getCachedAnalysis(username, maxAgeMinutes);
   if (!cached) return null;
@@ -43,9 +45,12 @@ async function cachedReport(username: string, maxAgeMinutes: number) {
   return NextResponse.json(result);
 }
 
-/** When a re-analysis isn't allowed right now, the existing report beats an error. */
-async function staleOr(username: string, error: string, status: number) {
-  return (await cachedReport(username, CACHE_ANY_AGE)) ?? NextResponse.json({ error }, { status });
+/**
+ * A crawl that isn't allowed right now answers with the reason. It never falls back to
+ * the old report: after a click on "re-analyze" that would look like nothing happened.
+ */
+function refused(error: string) {
+  return NextResponse.json({ error }, { status: 429 });
 }
 
 export async function POST(req: NextRequest) {
@@ -66,6 +71,12 @@ export async function POST(req: NextRequest) {
   const userToken = await sessionToken();
   const serverToken = process.env.GITHUB_TOKEN?.trim() || null;
   const canCrawl = GITHUB_API_ENABLED && Boolean(userToken || serverToken);
+
+  // Only a signed-in visitor is offered "re-analyze". Arriving here without a sign-in
+  // means it expired while the page was open: say so instead of re-sending the old report.
+  if (body.refresh === true && !userToken && signInConfigured()) {
+    return NextResponse.json({ error: EXPIRED_MESSAGE, needsSignIn: true }, { status: 401 });
+  }
   const forceFresh = body.refresh === true && Boolean(userToken);
 
   // 1. Cache first: an existing report costs GitHub nothing.
@@ -89,23 +100,19 @@ export async function POST(req: NextRequest) {
   if (userToken) {
     const login = (await sessionLogin()) ?? "unknown";
     if (await overLimitFor(`user:${login}`, "crawl-user", CRAWLS_PER_USER_PER_HOUR, 60)) {
-      return staleOr(
-        username,
-        `You've started ${CRAWLS_PER_USER_PER_HOUR} fresh analyses in the last hour, which is the limit that keeps RepoLens well inside GitHub's rules. Profiles that were already analyzed still open.`,
-        429,
+      return refused(
+        `You've started ${CRAWLS_PER_USER_PER_HOUR} fresh analyses in the last hour, which is the limit that keeps RepoLens well inside GitHub's rules. Try again later. Profiles that were already analyzed still open.`,
       );
     }
   } else {
     if (await overLimit(req, "crawl", CRAWLS_PER_VISITOR_PER_HOUR, 60)) {
-      return staleOr(
-        username,
+      return refused(
         `You've started ${CRAWLS_PER_VISITOR_PER_HOUR} fresh analyses in the last hour. Profiles that were already analyzed still open.`,
-        429,
       );
     }
-    if (await githubBreakerOpenUntil()) return staleOr(username, BUSY_MESSAGE, 429);
+    if (await githubBreakerOpenUntil()) return refused(BUSY_MESSAGE);
     const recent = await countFreshAnalyses(60);
-    if (recent !== null && recent >= SHARED_CRAWLS_PER_HOUR) return staleOr(username, BUSY_MESSAGE, 429);
+    if (recent !== null && recent >= SHARED_CRAWLS_PER_HOUR) return refused(BUSY_MESSAGE);
   }
 
   try {
@@ -124,14 +131,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(result);
   } catch (e) {
     if (e instanceof GitHubError) {
-      // Rate limited (the breaker is now open) → a stale report beats an error page.
-      if (e.status === 429) return staleOr(username, e.message, 429);
+      // Rate limited (and for a shared token, the breaker is now open).
+      if (e.status === 429) return refused(e.message);
       // The visitor's own token was rejected: it expired or was revoked. Sign them out.
       if (e.status === 401 && userToken) {
-        const res = NextResponse.json(
-          { error: "Your GitHub sign-in has expired. Sign in again to keep analyzing.", needsSignIn: true },
-          { status: 401 },
-        );
+        const res = NextResponse.json({ error: EXPIRED_MESSAGE, needsSignIn: true }, { status: 401 });
         res.cookies.delete(TOKEN_COOKIE);
         res.cookies.delete(LOGIN_COOKIE);
         return res;
